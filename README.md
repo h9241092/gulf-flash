@@ -2,9 +2,9 @@
 
 繁體中文的葉門、沙烏地阿拉伯與荷姆茲海峽事件地圖。使用 Vinext、React 與 Cloudflare Workers。
 
-- `app/map-data.ts`：逐筆附來源與位置精度的固定事件摘要，更新至 2026-09-23。
-- `app/api/news/route.ts`：從三個 Google News RSS 查詢取得最近 14 日報導，限定可信新聞來源、去除重複標題並保留最多 40 筆。英文標題以 MyMemory 公開 API 自動翻成繁體中文；翻譯失敗時保留英文原文。
-- `app/page.tsx`：頁面開啟、每 5 分鐘及回到分頁時檢查新聞；以原文與譯文中的地名進行保守配對。紫色新聞標記只表示報導提及地名。
+- `app/map-data.ts`：逐筆附來源、日期與地理範圍的編輯查核事件。
+- `app/api/news/route.ts`：讀取出版社與新聞索引的 RSS，去重後提供最多 40 則近 48 小時報導。英文標題分批翻譯，翻譯服務出錯時保留原文。來源讀取失敗或查詢暫無結果時，符合期限的上次快取會標示為舊資料。
+- `app/page.tsx`：開啟頁面與按下更新按鈕時取得新聞，頁面開啟時每 5 分鐘再檢查。紫色標記只表示報導提及地名。
 - `app/conflict-map.tsx`：可拖曳、縮放及用鍵盤選擇的 SVG 地圖，涵蓋紅海、葉門與荷姆茲海峽。
 - `app/oil-ticker.tsx`：在頁首嵌入 TradingView 的 WTI 與布蘭特原油即時參考報價，以 USD／桶顯示。
 - `public/region.json`：擷取自 Natural Earth 1:110m 國界，public domain。來源：https://github.com/nvkelso/natural-earth-vector/blob/master/geojson/ne_110m_admin_0_countries.geojson

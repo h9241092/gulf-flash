@@ -20,29 +20,12 @@ import {
 import ConflictMap from "./conflict-map";
 import OilTicker from "./oil-ticker";
 import { events, type MapEvent } from "./map-data";
+import type { Article, NewsFeed as Feed } from "./news-types";
 
 const eventsNewestFirst = [...events].sort((a, b) =>
   b.date.localeCompare(a.date),
 );
 const refreshIntervalMs = 5 * 60 * 1000;
-
-type Article = {
-  id: string;
-  title: string;
-  url: string;
-  source: string;
-  publishedAt: string;
-  language: "zh" | "en";
-  translatedTitle?: string;
-  translationStatus: "original" | "translated" | "unavailable";
-};
-
-type Feed = {
-  articles: Article[];
-  checkedAt: string;
-  status: string;
-  sources: { name: string; ok: boolean; count: number }[];
-};
 
 const aliases: Record<string, string> = {
   mokha: "Mokha|Mocha|摩卡",
@@ -95,6 +78,21 @@ const places = [
     lon: 46.68,
     lat: 24.71,
     re: /Riyadh|利雅德/i,
+  },
+  {
+    name: "艾卜哈",
+    en: "Abha",
+    lon: 42.66,
+    lat: 18.24,
+    re: /\bAbha\b|艾卜哈|艾卜哈/i,
+  },
+  {
+    name: "卡達北方海域",
+    en: "North of Qatar",
+    lon: 51.25,
+    lat: 26.98,
+    re: /Madinat ash Shamal|north of Qatar|卡達北方|卡塔爾北方/i,
+    precision: "海域概略位置・自動地名配對",
   },
   {
     name: "卡布布山區",
@@ -155,6 +153,42 @@ const places = [
       ...event,
       re: new RegExp(aliases[event.id] || event.name, "i"),
     })),
+  {
+    name: "葉門（國家層級）",
+    en: "Yemen",
+    lon: 47.1,
+    lat: 16.25,
+    re: /\bYemen(?:i|is)?\b|\bHouthi(?:s)?\b|葉門|也門|胡塞|青年運動/i,
+    precision: "國家層級・由新聞標題自動配對，非事件座標",
+    label: [18, 38],
+  },
+  {
+    name: "沙烏地阿拉伯（國家層級）",
+    en: "Saudi Arabia",
+    lon: 44.5,
+    lat: 25.8,
+    re: /\bSaudi(?: Arabia|s)?\b|沙烏地|沙特|沙國/i,
+    precision: "國家層級・由新聞標題自動配對，非事件座標",
+    label: [-132, -24],
+  },
+  {
+    name: "紅海（海域層級）",
+    en: "Red Sea",
+    lon: 39.7,
+    lat: 19.2,
+    re: /\bRed Sea\b|紅海|红海/i,
+    precision: "海域層級・由新聞標題自動配對，非船舶或攻擊座標",
+    label: [-108, 34],
+  },
+  {
+    name: "伊朗（國家層級）",
+    en: "Iran",
+    lon: 53.8,
+    lat: 27.7,
+    re: /\bIran(?:ian|ians)?\b|伊朗/i,
+    precision: "國家層級・由新聞標題自動配對，非事件座標",
+    label: [18, -28],
+  },
 ];
 
 function time(value: string) {
@@ -196,7 +230,7 @@ async function translateInBrowser(feed: Feed) {
   }
 
   const separator = "\n[|||]\n";
-  for (const batch of batches) {
+  await Promise.all(batches.map(async (batch) => {
     try {
       const url = new URL("https://clients5.google.com/translate_a/t");
       url.searchParams.set("client", "dict-chrome-ex");
@@ -207,18 +241,18 @@ async function translateInBrowser(feed: Feed) {
         signal: AbortSignal.timeout(8000),
         headers: { Accept: "application/json" },
       });
-      if (!response.ok) continue;
+      if (!response.ok) return;
       const payload = (await response.json()) as unknown;
-      if (!Array.isArray(payload) || typeof payload[0] !== "string") continue;
+      if (!Array.isArray(payload) || typeof payload[0] !== "string") return;
       const parts = payload[0]
         .split(/\s*\[\|\|\|\]\s*/)
         .map((part) => traditionalTerms(part.trim()));
-      if (parts.length !== batch.length) continue;
+      if (parts.length !== batch.length) return;
       batch.forEach((article, index) => {
-        if (parts[index]) translated.set(article.id, parts[index]);
+        if (/[\u3400-\u9fff]/.test(parts[index])) translated.set(article.id, parts[index]);
       });
     } catch {}
-  }
+  }));
 
   if (!translated.size) return feed;
   return {
@@ -251,21 +285,22 @@ export default function Home() {
     running.current = true;
     setBusy(true);
     try {
-      const response = await fetch(`/api/news?fresh=${Date.now()}`, {
+      const response = await fetch("/api/news", {
         cache: "no-store",
         signal: AbortSignal.timeout(45000),
       });
       if (!response.ok) throw new Error("News unavailable");
       let data: Feed = await response.json();
-      if (data.status === "unavailable") {
+      if (!data.articles.length && data.status !== "live") {
         setFailed(true);
         setFeed((old) =>
-          old
+          old?.articles.length && old.contentAt &&
+              Date.now() - Date.parse(old.contentAt) < 12 * 3_600_000
             ? {
-                ...old,
-                status: data.status,
-                sources: data.sources,
-                checkedAt: data.checkedAt,
+                ...data,
+                articles: old.articles,
+                status: "stale",
+                contentAt: old.contentAt,
               }
             : data,
         );
@@ -301,6 +336,7 @@ export default function Home() {
   const newsPins = useMemo<MapEvent[]>(() => {
     const used = new Set<string>();
     return (feed?.articles || []).flatMap((article) => {
+      if (Date.parse(article.publishedAt) < Date.now() - 48 * 3_600_000) return [];
       const searchable = `${article.title} ${article.translatedTitle || ""}`;
       const place = places.find((item) => item.re.test(searchable));
       if (!place || used.has(place.name)) return [];
@@ -312,7 +348,7 @@ export default function Home() {
           en: place.en,
           lon: place.lon,
           lat: place.lat,
-          date: article.publishedAt.slice(0, 10),
+          date: new Date(Date.parse(article.publishedAt) + 8 * 3_600_000).toISOString().slice(0, 10),
           type: "news",
           kind: "新聞提及・待查核",
           title: article.translatedTitle || article.title,
@@ -323,7 +359,9 @@ export default function Home() {
           precision:
             ("precision" in place && place.precision) ||
             "城市概略位置・自動地名配對",
-          label: [18, -28],
+          label:
+            ("label" in place && place.label) ||
+            [18, -28],
         },
       ];
     });
@@ -342,6 +380,29 @@ export default function Home() {
     const newest = mapEventsNewestFirst[0];
     if (newest && newest.date > selected.date) setSelected(newest);
   }, [mapEventsNewestFirst, newsPins.length, selected.date]);
+
+  useEffect(() => {
+    const current = mapEventsNewestFirst.find((event) => event.id === selected.id);
+    if (!current) {
+      userSelected.current = false;
+      setSelected(mapEventsNewestFirst[0]);
+      return;
+    }
+    if (
+      current.title !== selected.title || current.date !== selected.date || current.url !== selected.url
+    ) {
+      setSelected(current);
+    }
+  }, [mapEventsNewestFirst, selected.date, selected.id, selected.title, selected.url]);
+
+  const feedMessage = busy ? "正在取得公開新聞…"
+    : feed?.status === "stale" ? "顯示上次取得的新聞"
+    : feed?.status === "empty" ? "近 48 小時無符合條件的報導"
+    : failed ? "目前未能取得新報導"
+    : feed?.status === "partial" ? "部分來源已取得"
+    : feed ? "已取得公開新聞" : "準備讀取";
+  const untranslatedCount = feed?.articles.filter((article) =>
+    article.language === "en" && !article.translatedTitle).length ?? 0;
 
   return (
     <div className="site-shell map-site">
@@ -383,9 +444,9 @@ export default function Home() {
               disabled={busy}
             >
               <RefreshCw className={busy ? "spinning" : ""} />
-              {busy ? "正在更新與翻譯" : "更新新聞"}
+              {busy ? "正在更新新聞與地圖" : "更新新聞與地圖事件"}
             </Button>
-            <span>頁面開啟或返回時更新，每 5 分鐘檢查</span>
+            <span>同步更新新聞與自動地圖標記，每 5 分鐘檢查</span>
           </div>
         </div>
 
@@ -458,7 +519,7 @@ export default function Home() {
                   <span>最新在前</span>
                 </div>
                 <p className="feed-explanation">
-                  人工查核事件與可辨識地名的最新新聞一起顯示；紫色項目為自動定位、尚待查核。
+                  最新人工查核事件 {eventsNewestFirst[0].date}。紫色標記為新聞自動定位、尚待查核。
                 </p>
                 <div className="event-list">
                   {mapEventsNewestFirst.map((event) => (
@@ -491,25 +552,16 @@ export default function Home() {
 
               <TabsContent value="news">
                 <div className="feed-status" role="status">
-                  <span>
-                    {busy
-                      ? "正在取得並翻譯公開新聞…"
-                      : failed
-                        ? "來源暫時無法更新"
-                        : feed?.status === "partial"
-                          ? "部分來源已更新"
-                          : feed
-                            ? "已取得公開新聞"
-                            : "準備讀取"}
-                  </span>
+                  <span>{feedMessage}</span>
                 </div>
                 {feed?.checkedAt ? (
                   <p className="feed-explanation">
-                    最近檢查 {time(feed.checkedAt)}（台北）
+                    最近檢查來源 {time(feed.checkedAt)}（台北）
                   </p>
                 ) : null}
                 <p className="feed-explanation">
-                  英文標題會自動翻成繁體中文並保留原文；自動收錄與機器翻譯尚未獨立查核。
+                  機器翻譯附英文原文。
+                  {untranslatedCount > 0 && `目前有 ${untranslatedCount} 則先顯示英文原文。`}
                 </p>
 
                 {feed?.articles.length ? (
@@ -519,7 +571,7 @@ export default function Home() {
                       <article className="auto-news-item" key={article.id}>
                         <div className="article-meta">
                           <span className="source-label">{article.source}</span>
-                          <time>{time(article.publishedAt).slice(5)}</time>
+                          <time>發布 {time(article.publishedAt).slice(5)}</time>
                         </div>
                         <a
                           className="article-title"
@@ -545,6 +597,7 @@ export default function Home() {
                                 ? "機器翻譯 · 附英文原文"
                                 : "英文原文 · 翻譯暫不可用"}
                           </span>
+                          {article.updatedAt && <span>來源更新 {time(article.updatedAt).slice(5)}</span>}
                           {pin ? (
                             <button
                               className="locate-news"
@@ -571,25 +624,17 @@ export default function Home() {
                     </p>
                   </div>
                 )}
-                {failed && feed?.articles.length ? (
-                  <p className="notice">保留上次取得的內容，請留意報導日期。</p>
+                {(failed || feed?.status === "stale") && feed?.contentAt ? (
+                  <p className="notice">這批報導取得於 {time(feed.contentAt)}（台北）。</p>
                 ) : null}
                 <div className="source-health">
-                  {(feed?.sources || [
-                    { name: "中文新聞索引", ok: false, count: 0 },
-                    { name: "葉門國際新聞", ok: false, count: 0 },
-                    { name: "荷姆茲國際新聞", ok: false, count: 0 },
-                  ]).map((source) => (
+                  {feed?.sources.map((source) => (
                     <div key={source.name}>
                       <span>{source.name}</span>
                       <span>
-                        {feed
-                          ? source.ok
-                            ? `可讀取 · ${source.count} 則`
-                            : "暫不可用"
-                          : failed
-                            ? "暫不可用"
-                            : "檢查中"}
+                        {source.status === "articles" ? `${source.count} 則符合條件`
+                          : source.status === "empty" ? "可讀取 · 暫無符合報導"
+                          : "來源暫不可用"}
                       </span>
                     </div>
                   ))}
@@ -602,7 +647,7 @@ export default function Home() {
         <div className="methodology">
           <h2>如何判讀這張地圖</h2>
           <p>
-            底圖是地理參考，不呈現前線或控制區。紅色、藍色與橘色標記來自公開報導／聯合國聲明，位置精度逐筆標註；虛線圈是國家或省區層級通報。紫色空心標記由新報導標題的地名配對產生，不是已確認戰事。自動新聞透過公開新聞 RSS 與新聞搜尋索引，限定 Reuters、AP、BBC、中央社、中央廣播電臺、公視、DW、France 24、Al Jazeera、The Guardian 及聯合國等來源；英文標題經公開機器翻譯服務轉為繁體中文，並保留原文與發布時間。
+            底圖呈現概略地理位置。人工查核事件附來源與位置精度；紫色空心標記由最近 48 小時新聞標題中的地名產生。新聞來自公開 RSS 與限定媒體的新聞索引，保留原文與發布時間。來源提供更新時間時才會顯示。
           </p>
         </div>
 
